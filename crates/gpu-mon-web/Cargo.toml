@@ -1,0 +1,25 @@
+[package]
+name = "gpu-mon-web"
+description = "Local HTTP server, live stream and server-rendered dashboard for gpu-mon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+gpu-mon-core.workspace = true
+axum.workspace = true
+futures-util.workspace = true
+maud.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+
+[lints]
+workspace = true
