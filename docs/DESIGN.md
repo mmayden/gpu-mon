@@ -33,9 +33,23 @@ From the dataviz method this project follows:
 - Hover: a crosshair snaps to the nearest sample; the tooltip lists every series, values
   first. Keyboard: focus a chart, then Left/Right/Home/End. Tooltips never hold the only
   copy of a value: every chart has a table view.
-- Gaps longer than three sampling intervals break the line instead of drawing across an
-  outage.
+- Gaps longer than the stale limit (three sampling intervals, at least 3 s) break the line
+  instead of drawing across an outage.
+- At most 450 points per series (about one per pixel). Longer windows draw the peak of each
+  group of samples, so short spikes still show, and the chart title says "peak per 2 s".
+  The newest point is always the newest sample.
 - Text uses text colours, never series colours.
+
+## Accessibility
+
+- Status changes (Live, Degraded, Disconnected, ...) are announced through one polite
+  live region; keyboard steps through a chart are announced there too. The visual
+  tooltip is hidden from screen readers so it does not repeat every second.
+- Meters are decoration (`aria-hidden`); the number beside each is the value.
+- Each chart's table toggle names its chart for screen readers.
+- Frames pause while text in the page is selected, so names and PIDs can be copied.
+- Windows high-contrast mode: lines take the system text colour and differ by dash
+  pattern; legend keys follow.
 
 ## Colour
 
@@ -48,7 +62,11 @@ The dataviz reference palette, used as validated (no custom hues). It is defined
 | Surface / page | `#ffffff` / `#f9f9f9` | `#191919` / `#0b0b0b` |
 | Status good / warning / critical | `#0aac23` / `#fbb315` / `#dc3c3d` | same |
 
-Slots 1–4 in this order pass the adjacent-pair colour-vision checks in both modes. Dark
+Slots 1–4 in this order pass the adjacent-pair colour-vision checks in both modes.
+**Known exception:** in light mode, series 2–4 have 2.9, 2.5 and 2.1 to 1 contrast against
+white, under the 3 to 1 that WCAG 1.4.11 asks of graphics. Kept as the validated palette
+because every value is also in the legend, the tooltip and the table view; revisit if a
+darker light-mode step is added to the palette. Dark
 mode uses separately chosen steps, not an inversion. Status colours always come with an icon
 and a word. The theme follows the OS, and the header button can force light or dark (saved
 in the browser).

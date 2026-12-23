@@ -5,7 +5,9 @@ right now, what it did over the last 1, 5 or 15 minutes, and which apps are usin
 
 - **`gpu-mon`:** a tray icon that fills with GPU load, plus a dashboard window. Closing the
   window keeps it running in the tray; use the tray menu's **Quit gpu-mon** to stop it.
-- **`gpu-mon-server`:** the same dashboard, headless, for a terminal or a service.
+- **`gpu-mon-server`:** the same dashboard, headless, for a terminal. To keep it running in
+  the background, start it from Task Scheduler or a process supervisor (it is not a
+  Windows service by itself).
 
 Both serve the dashboard at <http://127.0.0.1:7420/>, which any browser on this PC can open.
 
@@ -22,12 +24,16 @@ Both serve the dashboard at <http://127.0.0.1:7420/>, which any browser on this 
 A note on "GPU load": NVML reports the share of time in which any work ran on the GPU, not
 how much of the GPU that work used. A light game can show high load at low power.
 
+Per-app "Compute" reads n/a when the driver lists no compute engine; many GeForce drivers
+count CUDA work under 3D.
+
 ## Requirements
 
 - Windows 10 or 11 with an NVIDIA driver (nvml.dll ships with the driver)
 - The WebView2 runtime for the window (built into Windows 11; without it, the dashboard
   opens in your browser instead)
-- To build: Rust (the version is pinned in `rust-toolchain.toml`; rustup installs it)
+- To build: Rust (the version is pinned in `rust-toolchain.toml`; rustup installs it) and
+  the MSVC build tools with the Windows SDK (for the linker and the icon resources)
 
 ## Build and run
 
@@ -49,7 +55,8 @@ Options (both programs):
 Starting `gpu-mon` a second time brings the running window forward.
 
 **Start at sign-in:** press Win+R, enter `shell:startup`, and in that folder create a
-shortcut to `gpu-mon.exe --minimized`.
+shortcut to `gpu-mon.exe`. In the shortcut's properties, add ` --minimized` after the
+quoted path in **Target**, for example `"C:\Tools\gpu-mon.exe" --minimized`.
 
 ## Endpoints
 
@@ -60,10 +67,13 @@ shortcut to `gpu-mon.exe --minimized`.
 | `/api/v1/snapshot` | Latest sample and health, JSON |
 | `/api/v1/history?window=300` | Samples in the window, JSON |
 | `/metrics` | Prometheus text format, for long-term history and alerts |
-| `/healthz` | 200 when samples arrive on time, 503 otherwise, JSON body |
+| `/healthz` | 200 when the state is Live, 503 otherwise (starting, degraded, stale, GPU unavailable); JSON body with the reason |
 
 To keep history beyond 15 minutes, point Prometheus (or any compatible collector) at
-`http://127.0.0.1:7420/metrics`. Alert on `gpu_mon_up == 0`.
+`http://127.0.0.1:7420/metrics`. Alert on `gpu_mon_up == 0`, and on
+`gpu_mon_per_app_up == 0` if you rely on the per-app table. Readings carry a `gpu` label;
+join `gpu_mon_gpu_info` for the name, UUID and driver. `gpu_mon_clock_limited{reason="thermal"}`
+is 1 while heat holds the clocks down.
 
 ## Logs
 
@@ -72,18 +82,22 @@ server writes to standard error. Set `GPU_MON_LOG=debug` for more detail.
 
 ## Security
 
-The server listens on 127.0.0.1 only and refuses requests whose `Host` is not a
-loopback name, so web pages cannot read it through DNS rebinding. There is no login:
-other programs and users on this PC can open the dashboard. See `docs/FMEA.md`.
+The server listens on 127.0.0.1 only. It refuses requests whose `Host` is not a loopback
+name (DNS rebinding) and requests that a browser marks as made by another site, and the
+page runs under a strict Content-Security-Policy with Trusted Types. There is no login:
+other programs and users on this PC can open the dashboard. See `docs/FMEA.md`, and
+`SECURITY.md` to report a problem.
 
 ## Development
 
-Read `AGENTS.md` first. The checks:
+Read `AGENTS.md` first; `CONTRIBUTING.md` has the short version. The checks, which CI
+also runs on every pull request:
 
 ```sh
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+cargo deny check        # advisories, licences, sources (install: cargo install cargo-deny)
 ```
 
 Diagnostics: `cargo run -p gpu-mon-core --example probe` prints one real sample as JSON;
@@ -95,3 +109,11 @@ Diagnostics: `cargo run -p gpu-mon-core --example probe` prints one real sample 
 - `docs/FMEA.md`: how each part can fail, and how you would know
 - `docs/DESIGN.md`: dashboard and chart rules
 - `docs/DESIGN-RHYTHM.md`: design feedback log
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
+[MIT license](LICENSE-MIT), at your option. Unless you explicitly state otherwise, any
+contribution intentionally submitted for inclusion in this project by you, as defined in
+the Apache-2.0 license, shall be dual licensed as above, without any additional terms or
+conditions.
