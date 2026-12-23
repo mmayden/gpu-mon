@@ -3,4 +3,6 @@
 *.rs text diff=rust
 *.md text diff=markdown
 *.toml text
-*.lock text -diff linguist-generated
+# Collapsed in GitHub's diffs, but still shown by `git diff` so dependency
+# changes are easy to review.
+*.lock text linguist-generated
