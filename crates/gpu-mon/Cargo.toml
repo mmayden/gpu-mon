@@ -1,0 +1,48 @@
+[package]
+name = "gpu-mon"
+description = "Live GPU monitor: tray app with a dashboard window, and a headless server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "gpu-mon"
+path = "src/main.rs"
+
+[[bin]]
+name = "gpu-mon-server"
+path = "src/bin/gpu-mon-server.rs"
+
+[dependencies]
+gpu-mon-core.workspace = true
+gpu-mon-web.workspace = true
+clap.workspace = true
+directories.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-appender.workspace = true
+tracing-subscriber.workspace = true
+tao.workspace = true
+tray-icon.workspace = true
+wry.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+  "Win32_Foundation",
+  "Win32_System_Com",
+  "Win32_UI_HiDpi",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+winresource.workspace = true
+
+[lints]
+workspace = true

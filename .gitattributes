@@ -1,0 +1,8 @@
+# Normalise line endings in the repository; check out with LF everywhere.
+* text=auto eol=lf
+*.rs text diff=rust
+*.md text diff=markdown
+*.toml text
+# Collapsed in GitHub's diffs, but still shown by `git diff` so dependency
+# changes are easy to review.
+*.lock text linguist-generated

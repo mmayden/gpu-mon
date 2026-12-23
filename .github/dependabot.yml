@@ -1,0 +1,20 @@
+# Monthly, grouped updates keep the number of pull requests (and CI runs) low.
+# Security updates are separate: turn on "Dependabot security updates" in the
+# repository's settings to get them as soon as an advisory is published.
+# Docs: https://docs.github.com/en/code-security/reference/supply-chain-security/dependabot-options-reference
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      cargo-compatible:
+        update-types: [minor, patch]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]
