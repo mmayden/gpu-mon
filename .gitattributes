@@ -1,0 +1,6 @@
+# Normalise line endings in the repository; check out with LF everywhere.
+* text=auto eol=lf
+*.rs text diff=rust
+*.md text diff=markdown
+*.toml text
+*.lock text -diff linguist-generated

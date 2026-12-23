@@ -1,0 +1,6 @@
+# Pinned so every machine and any future CI build with the same compiler.
+# Bump deliberately (see docs/DECISIONS.md, "Toolchain").
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"
