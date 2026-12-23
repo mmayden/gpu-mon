@@ -4,6 +4,8 @@ description = "GPU sampling, data model and in-memory history for gpu-mon"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
 publish.workspace = true
 
 [dependencies]
@@ -11,12 +13,16 @@ nvml-wrapper.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+# Not `workspace = true`: that would add the workspace's runtime features, and
+# this crate only needs the watch channel. Bump together with the workspace.
 tokio = { version = "1.55.0", default-features = false, features = ["sync"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [
   "Win32_Foundation",
+  "Win32_System_Diagnostics_ToolHelp",
   "Win32_System_Performance",
+  "Win32_System_SystemInformation",
   "Win32_System_Threading",
   "Win32_Graphics_Dxgi",
 ] }

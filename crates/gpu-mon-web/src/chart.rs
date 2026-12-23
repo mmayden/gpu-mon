@@ -60,6 +60,8 @@ pub struct Chart {
     pub reference: Option<RefLine>,
     /// A gap between samples longer than this breaks the line (an outage).
     pub gap_ms: u64,
+    /// Shown under the title, e.g. when points are peaks of several samples.
+    pub note: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -166,7 +168,10 @@ impl Chart {
         html! {
             div class="chart" id=(self.id) {
                 div class="chart-head" {
-                    h3 { (self.title) }
+                    h3 {
+                        (self.title)
+                        @if let Some(n) = &self.note { " " span class="note" { (n) } }
+                    }
                     @if !single {
                         ul class="legend" {
                             @for s in &self.series {
@@ -176,7 +181,7 @@ impl Chart {
                     }
                 }
                 svg class="plot" viewBox={"0 0 " (W) " " (H)} role="img" aria-label=(summary)
-                    tabindex="0" focusable="true" {
+                    tabindex="0" {
                     g class="grid" {
                         @for v in &ticks {
                             line x1=(X0) x2=(X1) y1=(fmt(y(*v))) y2=(fmt(y(*v))) {}
@@ -248,7 +253,7 @@ impl Chart {
         let rows: Vec<usize> = (0..n).rev().step_by(stride).collect();
         html! {
             details class="table-view" data-key=(self.id) {
-                summary { "Table" }
+                summary { "Table" span class="sr-only" { " of " (self.title) } }
                 table {
                     thead {
                         tr {
@@ -324,6 +329,7 @@ mod tests {
             }],
             reference: None,
             gap_ms: 3000,
+            note: None,
         }
     }
 
@@ -346,6 +352,34 @@ mod tests {
         let html = c.render().into_string();
         assert!(!html.contains("</script><b>"));
         assert!(html.contains("\\u003c/script\\u003e"));
+    }
+
+    #[test]
+    fn flat_single_and_odd_values_render() {
+        for values in [
+            vec![Some(0.0), Some(0.0)],
+            vec![Some(42.0), Some(42.0)],
+            vec![Some(f64::NAN), Some(f64::INFINITY)],
+        ] {
+            let c = chart(vec![1000, 2000], values);
+            let html = c.render().into_string();
+            assert!(html.contains("<svg"));
+            // Non-finite values never reach the drawing.
+            assert!(!html.contains("NaN") && !html.contains("inf"));
+        }
+        let c = chart(vec![1000], vec![Some(5.0)]);
+        assert!(c.render().into_string().contains(" h0.1"));
+    }
+
+    #[test]
+    fn table_is_thinned_to_thirty_rows() {
+        let n = 900;
+        let c = chart(
+            (0..n).map(|i| i * 10).collect(),
+            (0..n).map(|i| Some(i as f64)).collect(),
+        );
+        let html = c.table().into_string();
+        assert_eq!(html.matches("<tr>").count(), 30 + 1);
     }
 
     #[test]

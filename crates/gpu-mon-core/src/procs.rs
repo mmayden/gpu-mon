@@ -70,7 +70,8 @@ impl Aggregator {
         let pct = pct.min(100.0);
         let p = self.entry(inst);
         // Each engine instance is a separate piece of hardware, so a family's
-        // load is its busiest engine, as Task Manager shows it.
+        // load is its busiest engine, as Task Manager shows it. Engines outside
+        // the named families only count towards the overall figure.
         let slot = match kind {
             EngineKind::ThreeD => &mut p.three_d_pct,
             EngineKind::Compute => &mut p.compute_pct,
@@ -79,16 +80,13 @@ impl Aggregator {
             EngineKind::VideoDecode => &mut p.video_decode_pct,
             EngineKind::Other => &mut p.util_pct,
         };
-        *slot = slot.max(pct);
+        *slot = Some(slot.map_or(pct, |s| s.max(pct)));
     }
 
-    /// Adds one `GPU Process Memory\Dedicated Usage` reading in bytes.
-    /// Readings above `vram_total` are impossible and are dropped as invalid.
-    pub fn add_dedicated(&mut self, inst: &InstanceName, bytes: i64, vram_total: Option<u64>) {
-        let p = self.entry(inst);
-        p.dedicated_bytes = u64::try_from(bytes)
-            .ok()
-            .filter(|b| vram_total.is_none_or(|t| *b <= t));
+    /// Adds one `GPU Process Memory\Dedicated Usage` reading in bytes. A
+    /// negative reading is invalid and becomes `None`.
+    pub fn add_dedicated(&mut self, inst: &InstanceName, bytes: i64) {
+        self.entry(inst).dedicated_bytes = u64::try_from(bytes).ok();
     }
 
     fn entry(&mut self, inst: &InstanceName) -> &mut GpuProcess {
@@ -105,7 +103,6 @@ impl Aggregator {
     /// Finishes aggregation: computes each process's overall load, drops idle
     /// processes with no VRAM, and sorts busiest first.
     pub fn finish(self) -> HashMap<Luid, Vec<GpuProcess>> {
-        const MIN_BYTES: u64 = 1024 * 1024;
         self.by_luid
             .into_iter()
             .map(|(luid, procs)| {
@@ -121,43 +118,101 @@ impl Aggregator {
                             p.video_decode_pct,
                         ]
                         .into_iter()
-                        .fold(0.0, f64::max);
+                        .flatten()
+                        .reduce(f64::max);
                         p
                     })
-                    .filter(|p| p.util_pct >= 0.05 || p.dedicated_bytes.unwrap_or(0) >= MIN_BYTES)
+                    .filter(is_active)
                     .collect();
-                list.sort_by(|a, b| {
-                    b.util_pct
-                        .total_cmp(&a.util_pct)
-                        .then(b.dedicated_bytes.cmp(&a.dedicated_bytes))
-                        .then(a.pid.cmp(&b.pid))
-                });
+                sort_busiest_first(&mut list);
                 (luid, list)
             })
             .collect()
     }
 }
 
-/// Matches each GPU (NVML order, by name) to a Windows adapter LUID.
+/// Whether a process is worth listing: using the GPU or holding VRAM.
+pub fn is_active(p: &GpuProcess) -> bool {
+    const MIN_BYTES: u64 = 1024 * 1024;
+    p.util_pct.is_some_and(|u| u >= 0.05) || p.dedicated_bytes.is_some_and(|b| b >= MIN_BYTES)
+}
+
+/// Busiest first, then most VRAM, then lowest PID, so the order is stable.
+pub fn sort_busiest_first(list: &mut [GpuProcess]) {
+    list.sort_by(|a, b| {
+        b.util_pct
+            .unwrap_or(-1.0)
+            .total_cmp(&a.util_pct.unwrap_or(-1.0))
+            .then(b.dedicated_bytes.cmp(&a.dedicated_bytes))
+            .then(a.pid.cmp(&b.pid))
+    });
+}
+
+/// A GPU as NVML reports it, for matching to a Windows adapter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GpuKey<'a> {
+    pub name: &'a str,
+    /// NVML's combined id: vendor in the low 16 bits, device in the high 16.
+    pub pci_device_id: Option<u32>,
+}
+
+/// A hardware adapter as DXGI reports it, for matching to an NVML GPU.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdapterKey {
+    pub luid: Luid,
+    pub name: String,
+    pub vendor_id: u32,
+    pub device_id: u32,
+}
+
+impl AdapterKey {
+    /// Whether this adapter is the same model as `gpu`: by PCI ids when NVML
+    /// gave them, by name otherwise.
+    fn same_model(&self, gpu: &GpuKey<'_>) -> bool {
+        match gpu.pci_device_id {
+            Some(id) => id & 0xFFFF == self.vendor_id && id >> 16 == self.device_id,
+            None => gpu.name == self.name,
+        }
+    }
+}
+
+/// Matches each GPU (NVML order) to a Windows adapter LUID.
 ///
-/// Windows can list one GPU more than once (a phantom copy on hybrid-graphics
-/// desktops), but only the real adapter has counter data, so only adapters for
-/// which `has_data` is true are used. A GPU takes the first unused adapter with
-/// the same name, else the first unused one; `None` when none is left.
+/// A GPU only ever matches an adapter of the same model. Windows can list one
+/// GPU more than once (a phantom copy on hybrid-graphics desktops), and only
+/// the real adapter ever has counter data. `has_data` says whether an adapter
+/// has had counter data at any point so far. Among same-model adapters the
+/// choice is, in order: last tick's adapter if it has had data, any adapter
+/// that has, last tick's adapter, the first one. Keeping last tick's choice
+/// stops rows from jumping between two identical cards as their load changes.
+/// `None` when no adapter of that model is left.
 pub fn match_adapters(
-    gpu_names: &[&str],
-    adapters: &[(Luid, String)],
+    gpus: &[GpuKey<'_>],
+    adapters: &[AdapterKey],
     has_data: impl Fn(&Luid) -> bool,
+    previous: &[Option<Luid>],
 ) -> Vec<Option<Luid>> {
-    let mut free: Vec<&(Luid, String)> = adapters.iter().filter(|(l, _)| has_data(l)).collect();
-    gpu_names
-        .iter()
-        .map(|name| {
-            let i = free
+    let mut taken: Vec<Luid> = Vec::new();
+    gpus.iter()
+        .enumerate()
+        .map(|(i, gpu)| {
+            let candidates: Vec<Luid> = adapters
                 .iter()
-                .position(|(_, n)| n == name)
-                .or(if free.is_empty() { None } else { Some(0) })?;
-            Some(free.remove(i).0)
+                .filter(|a| a.same_model(gpu) && !taken.contains(&a.luid))
+                .map(|a| a.luid)
+                .collect();
+            let prev = previous
+                .get(i)
+                .copied()
+                .flatten()
+                .filter(|l| candidates.contains(l));
+            let pick = prev
+                .filter(&has_data)
+                .or_else(|| candidates.iter().copied().find(&has_data))
+                .or(prev)
+                .or_else(|| candidates.first().copied());
+            taken.extend(pick);
+            pick
         })
         .collect()
 }
@@ -169,9 +224,12 @@ pub use win::{Adapter, ProcessCounters, list_adapters};
 mod win {
     use std::collections::{HashMap, HashSet};
 
-    use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::Graphics::Dxgi::{
         CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_NOT_FOUND, IDXGIFactory1,
+    };
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
     };
     use windows::Win32::System::Performance::{
         PDH_CSTATUS_NEW_DATA, PDH_CSTATUS_VALID_DATA, PDH_FMT, PDH_FMT_COUNTERVALUE_ITEM_W,
@@ -183,7 +241,7 @@ mod win {
         OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
         QueryFullProcessImageNameW,
     };
-    use windows::core::{PCWSTR, PWSTR, w};
+    use windows::core::{Owned, PCWSTR, PWSTR, w};
 
     use super::{Aggregator, Luid, parse_instance};
     use crate::model::GpuProcess;
@@ -284,12 +342,8 @@ mod win {
             Ok(this)
         }
 
-        /// Reads the counters. `vram_total` maps each LUID to its VRAM size, used
-        /// to reject impossible memory readings.
-        pub fn collect(
-            &mut self,
-            vram_total: &HashMap<Luid, u64>,
-        ) -> Result<HashMap<Luid, Vec<GpuProcess>>, String> {
+        /// Reads the counters: per adapter LUID, the processes using it.
+        pub fn collect(&mut self) -> Result<HashMap<Luid, Vec<GpuProcess>>, String> {
             // SAFETY: valid query handle owned by self.
             check(unsafe { PdhCollectQueryData(self.query) }, "collect")?;
             let mut agg = Aggregator::default();
@@ -301,26 +355,46 @@ mod win {
             })?;
             read_array(self.memory, PDH_FMT_LARGE, |name, item| {
                 if let Some(inst) = parse_instance(name) {
-                    let total = vram_total.get(&inst.luid).copied();
                     // SAFETY: PDH_FMT_LARGE selects the largeValue member.
-                    agg.add_dedicated(&inst, unsafe { item.FmtValue.Anonymous.largeValue }, total);
+                    agg.add_dedicated(&inst, unsafe { item.FmtValue.Anonymous.largeValue });
                 }
             })?;
             let mut out = agg.finish();
-            let mut seen = HashSet::new();
-            for list in out.values_mut() {
-                for p in list.iter_mut() {
-                    seen.insert(p.pid);
-                    p.name = self
-                        .names
-                        .entry(p.pid)
-                        .or_insert_with(|| process_name(p.pid))
-                        .clone();
-                }
-            }
+            self.name_processes(&mut out);
+            Ok(out)
+        }
+
+        /// Fills in process names, from a cache of earlier ticks where possible.
+        fn name_processes(&mut self, out: &mut HashMap<Luid, Vec<GpuProcess>>) {
+            let seen: HashSet<u32> = out.values().flatten().map(|p| p.pid).collect();
             // Forget exited processes so a reused PID gets its new name.
             self.names.retain(|pid, _| seen.contains(pid));
-            Ok(out)
+            // Opening the process gives the full image path. That is refused for
+            // processes of other accounts (dwm.exe, services), so fall back to
+            // one process-list snapshot per tick, which needs no access rights.
+            let mut snapshot: Option<HashMap<u32, String>> = None;
+            for pid in seen {
+                if self.names.contains_key(&pid) {
+                    continue;
+                }
+                let name = image_name(pid).or_else(|| {
+                    snapshot
+                        .get_or_insert_with(snapshot_names)
+                        .get(&pid)
+                        .cloned()
+                });
+                // Only real names are cached; an unknown one is tried again next tick.
+                if let Some(name) = name {
+                    self.names.insert(pid, name);
+                }
+            }
+            for p in out.values_mut().flatten() {
+                p.name = self
+                    .names
+                    .get(&p.pid)
+                    .cloned()
+                    .unwrap_or_else(|| format!("pid {}", p.pid));
+            }
         }
     }
 
@@ -382,7 +456,11 @@ mod win {
                 if cs != PDH_CSTATUS_VALID_DATA && cs != PDH_CSTATUS_NEW_DATA {
                     continue;
                 }
-                // SAFETY: szName points into `buf` and is NUL-terminated.
+                if item.szName.is_null() {
+                    continue;
+                }
+                // SAFETY: szName is non-null and points to a NUL-terminated
+                // string inside `buf`, which is still alive.
                 let name = unsafe { item.szName.to_string() }.unwrap_or_default();
                 f(&name, item);
             }
@@ -391,34 +469,65 @@ mod win {
         Err("counter array kept changing size".to_owned())
     }
 
-    fn process_name(pid: u32) -> String {
-        let fallback = || format!("pid {pid}");
-        // SAFETY: limited query rights; the handle is closed below.
-        let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
-        else {
-            return fallback();
-        };
-        let mut buf = [0u16; 1024];
+    /// The executable's file name, from its full image path. `None` when the
+    /// process cannot be opened (another account's process, or it has exited).
+    fn image_name(pid: u32) -> Option<String> {
+        // SAFETY: limited query rights; on success the handle is owned here and
+        // closed when `handle` drops.
+        let handle =
+            unsafe { Owned::new(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?) };
+        // Long enough for any extended-length path.
+        let mut buf = vec![0u16; 32_768];
         let mut len = buf.len() as u32;
         // SAFETY: buffer and length describe valid writable memory.
-        let ok = unsafe {
+        unsafe {
             QueryFullProcessImageNameW(
-                handle,
+                *handle,
                 PROCESS_NAME_WIN32,
                 PWSTR(buf.as_mut_ptr()),
                 &raw mut len,
             )
-        };
-        // SAFETY: handle came from OpenProcess.
-        let _ = unsafe { CloseHandle(handle) };
-        if ok.is_err() {
-            return fallback();
         }
-        let path = String::from_utf16_lossy(&buf[..len as usize]);
+        .ok()?;
+        let path = String::from_utf16_lossy(buf.get(..len as usize)?);
         path.rsplit(['\\', '/'])
             .next()
             .filter(|s| !s.is_empty())
-            .map_or_else(fallback, str::to_owned)
+            .map(str::to_owned)
+    }
+
+    /// Executable names of every running process, keyed by PID.
+    fn snapshot_names() -> HashMap<u32, String> {
+        let mut out = HashMap::new();
+        // SAFETY: snapshot of the process list; the handle is owned here and
+        // closed when `snap` drops.
+        let Ok(snap) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
+            return out;
+        };
+        // SAFETY: the handle came from a successful call above and is not shared.
+        let snap = unsafe { Owned::new(snap) };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: valid snapshot handle; `dwSize` is set, as the API requires.
+        let mut more = unsafe { Process32FirstW(*snap, &raw mut entry) }.is_ok();
+        while more {
+            let len = entry
+                .szExeFile
+                .iter()
+                .position(|c| *c == 0)
+                .unwrap_or(entry.szExeFile.len());
+            if len > 0 {
+                out.insert(
+                    entry.th32ProcessID,
+                    String::from_utf16_lossy(&entry.szExeFile[..len]),
+                );
+            }
+            // SAFETY: as above.
+            more = unsafe { Process32NextW(*snap, &raw mut entry) }.is_ok();
+        }
+        out
     }
 }
 
@@ -462,6 +571,10 @@ mod tests {
         assert_eq!(i.engine, Some((7, EngineKind::Compute)));
     }
 
+    fn approx(a: Option<f64>, b: f64) -> bool {
+        a.is_some_and(|a| (a - b).abs() < f64::EPSILON)
+    }
+
     #[test]
     fn aggregates_like_task_manager() {
         let mut agg = Aggregator::default();
@@ -472,48 +585,119 @@ mod tests {
         agg.add_engine(&e3d0, 30.0);
         agg.add_engine(&e3d1, 45.0);
         agg.add_engine(&dec, 60.0);
-        agg.add_dedicated(&mem, 512 * 1024 * 1024, Some(24 << 30));
+        agg.add_dedicated(&mem, 512 * 1024 * 1024);
         let out = agg.finish();
         let p = &out[&(0, 1)][0];
-        assert!((p.three_d_pct - 45.0).abs() < f64::EPSILON);
-        assert!((p.util_pct - 60.0).abs() < f64::EPSILON);
+        assert!(approx(p.three_d_pct, 45.0));
+        assert!(approx(p.util_pct, 60.0));
         assert_eq!(p.dedicated_bytes, Some(512 * 1024 * 1024));
+        // No Compute engine in the counters: unknown, not zero.
+        assert_eq!(p.compute_pct, None);
     }
 
     #[test]
-    fn rejects_impossible_memory_and_bad_percentages() {
+    fn rejects_bad_percentages_and_negative_memory() {
         let mut agg = Aggregator::default();
         let e = parse_instance("pid_5_luid_0x0_0x1_phys_0_eng_0_engtype_3D").unwrap();
         let mem = parse_instance("pid_5_luid_0x0_0x1_phys_0").unwrap();
         agg.add_engine(&e, f64::NAN);
+        agg.add_engine(&e, -3.0);
         agg.add_engine(&e, 250.0);
-        // 2.7 TB on a 24 GiB card: seen from a real process on Windows 11.
-        agg.add_dedicated(&mem, 2_733_600_002_048, Some(24 << 30));
+        agg.add_dedicated(&mem, -1);
         let out = agg.finish();
         let p = &out[&(0, 1)][0];
-        assert!((p.util_pct - 100.0).abs() < f64::EPSILON);
+        assert!(approx(p.util_pct, 100.0));
         assert_eq!(p.dedicated_bytes, None);
     }
 
     #[test]
+    fn memory_only_process_has_no_load() {
+        let mut agg = Aggregator::default();
+        let mem = parse_instance("pid_7_luid_0x0_0x1_phys_0").unwrap();
+        agg.add_dedicated(&mem, 64 << 20);
+        let out = agg.finish();
+        assert_eq!(out[&(0, 1)][0].util_pct, None);
+    }
+
+    fn adapter(luid: u32, name: &str, device: u32) -> AdapterKey {
+        AdapterKey {
+            luid: (0, luid),
+            name: name.to_owned(),
+            vendor_id: 0x10DE,
+            device_id: device,
+        }
+    }
+
+    fn gpu(name: &str, device: u32) -> GpuKey<'_> {
+        GpuKey {
+            name,
+            pci_device_id: Some(device << 16 | 0x10DE),
+        }
+    }
+
+    #[test]
     fn skips_phantom_adapter_without_data() {
-        // Seen on a real desktop: DXGI lists the RTX 4090 twice; only the
-        // first LUID has counter instances.
+        // Seen on a real desktop: DXGI lists the RTX 4090 twice; only one LUID
+        // has counter instances.
         let adapters = vec![
-            ((0, 0xC3CE), "RTX".to_owned()),
-            ((0, 0x16CEC), "RTX".to_owned()),
+            adapter(0xC3CE, "RTX", 0x2684),
+            adapter(0x16CEC, "RTX", 0x2684),
         ];
-        let m = match_adapters(&["RTX"], &adapters, |l| *l == (0, 0x16CEC));
+        let g = [gpu("RTX", 0x2684)];
+        let m = match_adapters(&g, &adapters, |l| *l == (0, 0x16CEC), &[]);
         assert_eq!(m, vec![Some((0, 0x16CEC))]);
-        let m = match_adapters(&["RTX"], &adapters, |l| *l == (0, 0xC3CE));
+        let m = match_adapters(&g, &adapters, |l| *l == (0, 0xC3CE), &[]);
         assert_eq!(m, vec![Some((0, 0xC3CE))]);
     }
 
     #[test]
-    fn matches_by_name_then_order() {
-        let adapters = vec![((0, 1), "A".to_owned()), ((0, 2), "B".to_owned())];
-        let m = match_adapters(&["B", "A", "C"], &adapters, |_| true);
-        assert_eq!(m, vec![Some((0, 2)), Some((0, 1)), None]);
+    fn idle_gpu_never_takes_another_models_adapter() {
+        let adapters = vec![adapter(1, "A", 0x1111), adapter(2, "B", 0x2222)];
+        let g = [gpu("A", 0x1111), gpu("B", 0x2222)];
+        // Only B has processes; A is idle but still gets its own adapter.
+        let m = match_adapters(&g, &adapters, |l| *l == (0, 2), &[]);
+        assert_eq!(m, vec![Some((0, 1)), Some((0, 2))]);
+        // A GPU of a model Windows does not list gets nothing.
+        let m = match_adapters(&[gpu("C", 0x3333)], &adapters, |_| true, &[]);
+        assert_eq!(m, vec![None]);
+    }
+
+    #[test]
+    fn matches_by_name_without_pci_ids() {
+        let adapters = vec![adapter(1, "A", 0x1111), adapter(2, "B", 0x2222)];
+        let g = [
+            GpuKey {
+                name: "B",
+                pci_device_id: None,
+            },
+            GpuKey {
+                name: "A",
+                pci_device_id: None,
+            },
+        ];
+        let m = match_adapters(&g, &adapters, |_| true, &[]);
+        assert_eq!(m, vec![Some((0, 2)), Some((0, 1))]);
+    }
+
+    #[test]
+    fn identical_cards_keep_their_adapter() {
+        let adapters = vec![adapter(1, "X", 0x2684), adapter(2, "X", 0x2684)];
+        let g = [gpu("X", 0x2684), gpu("X", 0x2684)];
+        let prev = [Some((0, 2)), Some((0, 1))];
+        let m = match_adapters(&g, &adapters, |_| true, &prev);
+        assert_eq!(m, prev.to_vec());
+    }
+
+    #[test]
+    fn leaves_a_phantom_once_the_real_adapter_shows_data() {
+        let adapters = vec![adapter(1, "X", 0x2684), adapter(2, "X", 0x2684)];
+        let g = [gpu("X", 0x2684)];
+        // Nothing had data yet, so the first adapter was taken: the phantom.
+        let m = match_adapters(&g, &adapters, |_| false, &[]);
+        assert_eq!(m, vec![Some((0, 1))]);
+        // The real adapter shows data: switch to it.
+        let m = match_adapters(&g, &adapters, |l| *l == (0, 2), &m);
+        assert_eq!(m, vec![Some((0, 2))]);
     }
 
     #[test]

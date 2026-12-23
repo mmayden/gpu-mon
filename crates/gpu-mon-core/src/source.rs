@@ -1,6 +1,7 @@
 //! Where samples come from: NVML for the GPU itself, plus the Windows counters
 //! for per-process use.
 
+#[cfg(windows)]
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -13,7 +14,9 @@ use nvml_wrapper::enum_wrappers::device::{
 };
 use nvml_wrapper::error::NvmlError;
 
-use crate::model::{ClockLimit, GpuInfo, GpuProcess, GpuReading, GpuSample};
+#[cfg(windows)]
+use crate::model::GpuProcess;
+use crate::model::{ClockLimit, GpuInfo, GpuReading, GpuSample};
 
 /// Why a tick produced no sample.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -27,9 +30,17 @@ pub enum SourceError {
     Failed(String),
 }
 
+/// What one tick collected.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Collected {
+    pub gpus: Vec<GpuSample>,
+    /// Why per-app data is missing this tick, when it is.
+    pub per_app_error: Option<String>,
+}
+
 /// A producer of GPU samples. The sampler thread calls it once per tick.
 pub trait Source: Send {
-    fn sample(&mut self) -> Result<Vec<GpuSample>, SourceError>;
+    fn sample(&mut self) -> Result<Collected, SourceError>;
 }
 
 /// Samples every NVIDIA GPU through NVML.
@@ -39,12 +50,20 @@ pub struct NvmlSource {
     infos: Vec<Arc<GpuInfo>>,
     retry_at: Option<Instant>,
     backoff: Duration,
+    /// Why NVML is down, repeated on every tick until it is back, so the hub
+    /// sees one steady message and logs it once.
+    down: Option<String>,
+    /// Ticks in a row that failed without a fatal error.
+    failed_streak: u32,
+    initialised_once: bool,
     #[cfg(windows)]
     procs: ProcState,
 }
 
 const BACKOFF_MIN: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(10);
+/// After this many failed ticks in a row, start NVML afresh.
+const FAILS_BEFORE_REINIT: u32 = 5;
 
 impl Default for NvmlSource {
     fn default() -> Self {
@@ -59,6 +78,9 @@ impl NvmlSource {
             infos: Vec::new(),
             retry_at: None,
             backoff: BACKOFF_MIN,
+            down: None,
+            failed_streak: 0,
+            initialised_once: false,
             #[cfg(windows)]
             procs: ProcState::default(),
         }
@@ -71,30 +93,44 @@ impl NvmlSource {
         if let Some(at) = self.retry_at
             && Instant::now() < at
         {
-            return Err(SourceError::Unavailable("waiting to retry NVML".to_owned()));
+            let why = self
+                .down
+                .clone()
+                .unwrap_or_else(|| "waiting to retry NVML".to_owned());
+            return Err(SourceError::Unavailable(why));
         }
-        match Nvml::init() {
+        match init_nvml() {
             Ok(nvml) => {
-                tracing::info!("NVML initialised");
+                if self.initialised_once {
+                    tracing::debug!("NVML re-initialised");
+                } else {
+                    tracing::info!("NVML initialised");
+                    self.initialised_once = true;
+                }
                 self.nvml = Some(nvml);
                 self.infos.clear();
                 self.retry_at = None;
-                self.backoff = BACKOFF_MIN;
                 Ok(())
             }
             Err(e) => {
-                self.retry_at = Some(Instant::now() + self.backoff);
-                self.backoff = (self.backoff * 2).min(BACKOFF_MAX);
-                Err(SourceError::Unavailable(format!("NVML init: {e}")))
+                let why = format!("NVML init: {e}");
+                self.mark_down(why.clone());
+                Err(SourceError::Unavailable(why))
             }
         }
     }
 
-    fn drop_nvml(&mut self, why: &NvmlError) {
-        tracing::warn!(error = %why, "lost NVML; will re-initialise");
+    /// Drops the NVML handle and schedules a retry with growing backoff. The
+    /// backoff only resets after a successful sample, so a GPU that keeps
+    /// failing right after a successful init does not spin.
+    fn mark_down(&mut self, why: String) {
+        tracing::debug!(error = %why, backoff = ?self.backoff, "NVML down; will retry");
         self.nvml = None;
         self.infos.clear();
-        self.retry_at = Some(Instant::now() + BACKOFF_MIN);
+        self.retry_at = Some(Instant::now() + self.backoff);
+        self.backoff = (self.backoff * 2).min(BACKOFF_MAX);
+        self.down = Some(why);
+        self.failed_streak = 0;
         #[cfg(windows)]
         {
             self.procs = ProcState::default();
@@ -103,7 +139,7 @@ impl NvmlSource {
 }
 
 impl Source for NvmlSource {
-    fn sample(&mut self) -> Result<Vec<GpuSample>, SourceError> {
+    fn sample(&mut self) -> Result<Collected, SourceError> {
         self.ensure_nvml()?;
         let result = {
             let nvml = self.nvml.as_ref().expect("ensured above");
@@ -112,17 +148,57 @@ impl Source for NvmlSource {
         let mut gpus = match result {
             Ok(g) => g,
             Err(e) if is_fatal(&e) => {
-                self.drop_nvml(&e);
-                return Err(SourceError::Unavailable(e.to_string()));
+                let why = e.to_string();
+                self.mark_down(why.clone());
+                return Err(SourceError::Unavailable(why));
             }
-            Err(e) => return Err(SourceError::Failed(e.to_string())),
+            Err(e) => {
+                // A driver stuck returning the same non-fatal error is only
+                // cleared by starting over.
+                self.failed_streak += 1;
+                if self.failed_streak >= FAILS_BEFORE_REINIT {
+                    self.mark_down(format!("NVML kept failing: {e}"));
+                }
+                return Err(SourceError::Failed(e.to_string()));
+            }
         };
+        self.backoff = BACKOFF_MIN;
+        self.down = None;
+        self.failed_streak = 0;
         #[cfg(windows)]
-        self.procs.attach(&mut gpus);
+        let per_app_error = self.procs.attach(&mut gpus);
         #[cfg(not(windows))]
-        let _ = &mut gpus;
-        Ok(gpus)
+        let per_app_error = Some("per-app data is only available on Windows".to_owned());
+        Ok(Collected {
+            gpus,
+            per_app_error,
+        })
     }
+}
+
+/// Loads NVML from the Windows system folder, where current NVIDIA drivers
+/// install it, so a planted `nvml.dll` next to the program cannot be loaded
+/// first. Falls back to the default search only when it is not there.
+fn init_nvml() -> Result<Nvml, NvmlError> {
+    #[cfg(windows)]
+    if let Some(path) = system_nvml_path() {
+        return Nvml::builder().lib_path(path.as_os_str()).init();
+    }
+    Nvml::init()
+}
+
+#[cfg(windows)]
+fn system_nvml_path() -> Option<std::path::PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
+    let mut buf = [0u16; 512];
+    // SAFETY: the slice gives the API both the buffer and its length.
+    let n = unsafe { GetSystemDirectoryW(Some(&mut buf)) } as usize;
+    if n == 0 || n >= buf.len() {
+        return None;
+    }
+    let path = std::path::PathBuf::from(std::ffi::OsString::from_wide(&buf[..n])).join("nvml.dll");
+    path.is_file().then_some(path)
 }
 
 /// Errors after which the NVML handle is no longer usable.
@@ -172,11 +248,13 @@ fn read_info(
     index: u32,
     driver_version: Option<String>,
 ) -> Result<GpuInfo, NvmlError> {
+    let pci = opt(d.pci_info())?;
     Ok(GpuInfo {
         index,
         name: opt(d.name())?.unwrap_or_else(|| format!("GPU {index}")),
         uuid: opt(d.uuid())?,
-        pci_bus_id: opt(d.pci_info())?.map(|p| p.bus_id),
+        pci_device_id: pci.as_ref().map(|p| p.pci_device_id),
+        pci_bus_id: pci.map(|p| p.bus_id),
         driver_version,
         memory_total_bytes: opt(d.memory_info())?.map(|m| m.total),
         temp_slowdown_c: opt(d.temperature_threshold(TemperatureThreshold::Slowdown))?,
@@ -206,8 +284,8 @@ fn read_device(d: &Device<'_>, info: &GpuInfo) -> Result<GpuReading, NvmlError> 
         clock_video_mhz: opt(d.clock_info(Clock::Video))?,
         pstate: opt(d.performance_state())?.and_then(pstate_number),
         clock_limits: opt(d.current_throttle_reasons())?.map(clock_limits),
-        pcie_tx_kib_s: opt(d.pcie_throughput(PcieUtilCounter::Send))?,
-        pcie_rx_kib_s: opt(d.pcie_throughput(PcieUtilCounter::Receive))?,
+        pcie_tx_kb_s: opt(d.pcie_throughput(PcieUtilCounter::Send))?,
+        pcie_rx_kb_s: opt(d.pcie_throughput(PcieUtilCounter::Receive))?,
         pcie_link_gen: opt(d.current_pcie_link_gen())?,
         pcie_link_width: opt(d.current_pcie_link_width())?,
         processes: None,
@@ -284,86 +362,113 @@ pub fn clock_limits(r: ThrottleReasons) -> Vec<ClockLimit> {
 #[derive(Debug, Default)]
 struct ProcState {
     counters: Option<crate::procs::ProcessCounters>,
-    /// NVIDIA hardware adapters as DXGI lists them: `(LUID, name)`. May hold
-    /// phantom duplicates of one GPU (seen on hybrid-graphics desktops).
-    adapters: Vec<(crate::procs::Luid, String)>,
+    /// NVIDIA hardware adapters as DXGI lists them. May hold phantom
+    /// duplicates of one GPU (seen on hybrid-graphics desktops).
+    adapters: Vec<crate::procs::AdapterKey>,
+    /// Adapters that have had counter data since the counters were opened.
+    seen_data: std::collections::HashSet<crate::procs::Luid>,
+    /// Last tick's adapter for each GPU.
+    assigned: Vec<Option<crate::procs::Luid>>,
     retry_at: Option<Instant>,
-    /// Last error, so a persisting failure is logged once, not every second.
-    last_error: Option<String>,
-    mismatch_logged: bool,
+    /// Current problem, so a persisting one is logged once, and its end too.
+    problem: Option<String>,
 }
 
 #[cfg(windows)]
 impl ProcState {
-    fn attach(&mut self, gpus: &mut [GpuSample]) {
-        match self.collect(gpus) {
-            // Waiting out the retry delay after a failure: no per-process data.
-            Ok(None) => {}
+    /// Fills in each GPU's processes. Returns why per-app data is missing, if it is.
+    fn attach(&mut self, gpus: &mut [GpuSample]) -> Option<String> {
+        use crate::procs::{GpuKey, is_active, match_adapters, sort_busiest_first};
+        let problem = match self.collect() {
+            // Waiting out the retry delay, or the first tick after opening the
+            // counters: no data, and the problem (if any) is unchanged.
+            Ok(None) => self.problem.clone(),
             Ok(Some(mut by_luid)) => {
-                if self.last_error.take().is_some() {
-                    tracing::info!("per-process GPU counters recovered");
+                self.seen_data.extend(by_luid.keys().copied());
+                let keys: Vec<GpuKey<'_>> = gpus
+                    .iter()
+                    .map(|g| GpuKey {
+                        name: &g.info.name,
+                        pci_device_id: g.info.pci_device_id,
+                    })
+                    .collect();
+                let matched = match_adapters(
+                    &keys,
+                    &self.adapters,
+                    |l| self.seen_data.contains(l),
+                    &self.assigned,
+                );
+                let mut unmatched = Vec::new();
+                for (gpu, luid) in gpus.iter_mut().zip(&matched) {
+                    let Some(luid) = luid else {
+                        unmatched.push(gpu.info.name.clone());
+                        continue;
+                    };
+                    let mut list = by_luid.remove(luid).unwrap_or_default();
+                    // Windows sometimes reports impossible VRAM use (2.7 TB for
+                    // one process on a 24 GiB card): drop what exceeds this GPU.
+                    let total = gpu
+                        .reading
+                        .memory_total_bytes
+                        .or(gpu.info.memory_total_bytes);
+                    for p in &mut list {
+                        p.dedicated_bytes =
+                            p.dedicated_bytes.filter(|b| total.is_none_or(|t| *b <= t));
+                    }
+                    list.retain(is_active);
+                    sort_busiest_first(&mut list);
+                    gpu.reading.processes = Some(list);
                 }
-                let names: Vec<&str> = gpus.iter().map(|g| g.info.name.as_str()).collect();
-                let matched = crate::procs::match_adapters(&names, &self.adapters, |l| {
-                    by_luid.contains_key(l)
-                });
-                if matched.iter().any(Option::is_none) && !self.mismatch_logged {
-                    self.mismatch_logged = true;
-                    tracing::warn!(
-                        gpus = gpus.len(),
-                        adapters = ?self.adapters,
-                        "could not match every GPU to a Windows adapter; per-app data missing for some"
-                    );
-                }
-                for (gpu, luid) in gpus.iter_mut().zip(matched) {
-                    gpu.reading.processes = luid.map(|l| by_luid.remove(&l).unwrap_or_default());
-                }
+                self.assigned = matched;
+                (!unmatched.is_empty())
+                    .then(|| format!("no Windows adapter matches {}", unmatched.join(", ")))
             }
             Err(e) => {
-                if self.last_error.as_deref() != Some(e.as_str()) {
-                    tracing::warn!(error = %e, "per-process GPU counters unavailable");
-                    self.last_error = Some(e);
-                }
                 self.counters = None;
                 self.retry_at = Some(Instant::now() + Duration::from_secs(10));
+                Some(format!("per-process counters: {e}"))
             }
+        };
+        if problem != self.problem {
+            if let Some(p) = &problem {
+                tracing::warn!(error = %p, adapters = ?self.adapters, "per-app GPU data unavailable");
+            } else {
+                tracing::info!("per-app GPU data available again");
+            }
+            self.problem.clone_from(&problem);
         }
+        problem
     }
 
-    fn collect(
-        &mut self,
-        gpus: &[GpuSample],
-    ) -> Result<Option<HashMap<crate::procs::Luid, Vec<GpuProcess>>>, String> {
+    /// Reads the counters. `Ok(None)` when there is nothing to read this tick.
+    fn collect(&mut self) -> Result<Option<HashMap<crate::procs::Luid, Vec<GpuProcess>>>, String> {
         const NVIDIA: u32 = 0x10DE;
-        if self.counters.is_none() {
+        let Some(counters) = self.counters.as_mut() else {
             if self.retry_at.is_some_and(|at| Instant::now() < at) {
                 return Ok(None);
             }
             self.adapters = crate::procs::list_adapters()?
                 .into_iter()
                 .filter(|a| a.vendor_id == NVIDIA && !a.software)
-                .map(|a| (a.luid, a.description))
+                .map(|a| crate::procs::AdapterKey {
+                    luid: a.luid,
+                    name: a.description,
+                    vendor_id: a.vendor_id,
+                    device_id: a.device_id,
+                })
                 .collect();
-            self.adapters.dedup_by_key(|a| a.0);
+            self.adapters.dedup_by_key(|a| a.luid);
+            // LUIDs can change when the driver restarts: start matching afresh.
+            self.seen_data.clear();
+            self.assigned.clear();
             tracing::debug!(adapters = ?self.adapters, "NVIDIA adapters");
             self.counters = Some(crate::procs::ProcessCounters::new()?);
-        }
-        // VRAM size per adapter, to reject impossible per-process readings.
-        let totals: HashMap<_, _> = self
-            .adapters
-            .iter()
-            .filter_map(|(luid, name)| {
-                gpus.iter()
-                    .find(|g| g.info.name == *name)
-                    .and_then(|g| g.reading.memory_total_bytes)
-                    .map(|t| (*luid, t))
-            })
-            .collect();
-        self.counters
-            .as_mut()
-            .expect("created above")
-            .collect(&totals)
-            .map(Some)
+            // Utilization is a rate over the time since the last collect. The
+            // counters were primed just now, so reading again in this tick
+            // would show every process at 0 %: wait for the next tick.
+            return Ok(None);
+        };
+        counters.collect().map(Some)
     }
 }
 

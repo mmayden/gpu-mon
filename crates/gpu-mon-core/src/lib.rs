@@ -13,5 +13,5 @@ pub mod source;
 
 pub use hub::{Health, Hub, State};
 pub use model::{ClockLimit, EngineKind, GpuInfo, GpuProcess, GpuReading, GpuSample, Sample};
-pub use sampler::{Sampler, now_unix_ms};
-pub use source::{NvmlSource, Source, SourceError};
+pub use sampler::{Sampler, THREAD_NAME as SAMPLER_THREAD_NAME, now_unix_ms};
+pub use source::{Collected, NvmlSource, Source, SourceError};

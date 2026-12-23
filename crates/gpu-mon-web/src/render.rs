@@ -11,6 +11,10 @@ use crate::format::{gib, mb_s, num, thousands, watts};
 /// Time windows the page offers, in seconds.
 pub const WINDOWS: [u64; 3] = [60, 300, 900];
 const PROCESS_ROWS: usize = 12;
+/// Most points drawn per series: about one per pixel of a chart. Longer
+/// windows are thinned to the peak of each group of samples, so short spikes
+/// still show and a frame stays small.
+const MAX_POINTS: usize = 450;
 
 /// What one viewer is looking at: chosen by the page's query string.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,19 +87,20 @@ pub fn page(view: View, health: &Health, samples: &[Arc<Sample>]) -> Html {
                         }
                         @if gpus.len() > 1 {
                             div class="seg" role="group" aria-label="GPU" {
-                                @for g in gpus {
-                                    @let i = g.info.index as usize;
+                                @for (i, g) in gpus.iter().enumerate() {
                                     a href={"?" (View { gpu: i, ..view }.query())}
                                         aria-current=[(i == view.gpu).then_some("true")] {
-                                        "GPU " (i)
+                                        "GPU " (g.info.index)
                                     }
                                 }
                             }
                         }
-                        button type="button" id="theme" class="ghost" aria-label="Colour theme" { "Theme: auto" }
+                        button type="button" id="theme" class="ghost" { "Theme: auto" }
                     }
                 }
-                div id="conn" class="banner" role="status" hidden {
+                // Screen readers hear state changes here; the script fills it.
+                div id="announce" class="sr-only" role="status" {}
+                div id="conn" class="banner" hidden {
                     span class="icon warning" aria-hidden="true" { "!" }
                     "Lost connection to the gpu-mon service. Retrying; the numbers below are frozen."
                 }
@@ -133,12 +138,16 @@ pub fn live(view: View, health: &Health, samples: &[Arc<Sample>]) -> Html {
                 section class="charts" aria-label="History" {
                     @for c in charts(view, health, samples) { (c.render()) }
                 }
-                (processes(g))
+                (processes(g, health.per_app_error.as_deref()))
             }
             None => {
                 section class="empty" {
-                    @match health.state {
-                        State::Starting => p { "Waiting for the first reading…" },
+                    @match (health.state, latest) {
+                        (State::Starting, _) => p { "Waiting for the first reading…" },
+                        (_, Some(s)) if !s.gpus.is_empty() && view.gpu >= s.gpus.len() => {
+                            p { "There is no GPU " (view.gpu) " on this computer." }
+                            p { a href={"?" (View { gpu: 0, ..view }.query())} { "Show GPU 0" } }
+                        }
                         _ => {
                             p { "No GPU reading available." }
                             @if let Some(e) = &health.last_error { p class="muted" { (e) } }
@@ -196,16 +205,25 @@ fn level_for(v: f64, warn: f64, crit: f64) -> Level {
     }
 }
 
-/// A thin meter: fill share 0..1, coloured by level, on a track of the same ramp.
-fn meter(share: Option<f64>, level: Level, label: &str) -> Html {
+/// A thin meter: fill share 0..1, coloured by level, on a track of the same
+/// ramp. Decoration only: the number beside it carries the value.
+fn meter(share: Option<f64>, level: Level) -> Html {
     let pct = share.map_or(0.0, |s| (s * 100.0).clamp(0.0, 100.0));
     html! {
-        svg class={"meter " (level.class())} width="100%" height="6" role="img" aria-label=(label) {
+        svg class={"meter " (level.class())} width="100%" height="6" aria-hidden="true" {
             rect class="track" width="100%" height="6" rx="3" {}
             @if pct > 0.0 {
                 rect class="fill" width={(format!("{pct:.1}")) "%"} height="6" rx="3" {}
             }
         }
+    }
+}
+
+/// A value with its unit; just "n/a" when there is no value.
+fn value(v: Option<f64>, decimals: usize, unit: &str) -> Html {
+    html! {
+        (num(v, decimals))
+        @if v.is_some() { span class="unit" { (unit) } }
     }
 }
 
@@ -241,26 +259,27 @@ fn figures(g: &GpuSample) -> Html {
         section class="figures" aria-label="Now" {
             div class="hero card" {
                 div class="label" { "GPU load" }
-                div class="hero-value" {
-                    (num(util, 0)) @if util.is_some() { span class="unit" { "%" } }
-                }
-                (meter(util.map(|u| u / 100.0), Level::Ok, "GPU load"))
+                div class="hero-value" { (value(util, 0, "%")) }
+                (meter(util.map(|u| u / 100.0), Level::Ok))
                 div class="sub" {
-                    "Memory controller " (num(r.util_memory_pct.map(f64::from), 0)) "%"
+                    "Memory controller " (value(r.util_memory_pct.map(f64::from), 0, "%"))
                     @if let Some(p) = r.pstate { " · P" (p) }
                 }
             }
             div class="tiles" {
                 div class="tile card" {
                     div class="label" { "VRAM" }
-                    div class="value" { (num(used, 1)) span class="unit" { " / " (num(total, 1)) " GiB" } }
-                    (meter(vram_share, vram_level, "VRAM used"))
+                    div class="value" {
+                        (num(used, 1))
+                        span class="unit" { " / " (num(total, 1)) @if total.is_some() { " GiB" } }
+                    }
+                    (meter(vram_share, vram_level))
                     div class="sub" { (level_note(vram_level, "Nearly full")) }
                 }
                 div class="tile card" {
                     div class="label" { "Temperature" }
-                    div class="value" { (num(temp, 0)) span class="unit" { " °C" } }
-                    (meter(temp.zip(slowdown).map(|(t, s)| t / s), temp_level, "Temperature against slowdown point"))
+                    div class="value" { (value(temp, 0, " °C")) }
+                    (meter(temp.zip(slowdown).map(|(t, s)| t / s), temp_level))
                     div class="sub" {
                         (level_note(temp_level, "Hot"))
                         @if let Some(s) = info.temp_slowdown_c { " Slows down at " (s) " °C" }
@@ -268,8 +287,11 @@ fn figures(g: &GpuSample) -> Html {
                 }
                 div class="tile card" {
                     div class="label" { "Power" }
-                    div class="value" { (r.power_w.map_or_else(|| "n/a".into(), watts)) span class="unit" { " W" } }
-                    (meter(power_share, power_level, "Power against limit"))
+                    div class="value" {
+                        (r.power_w.map_or_else(|| "n/a".into(), watts))
+                        @if r.power_w.is_some() { span class="unit" { " W" } }
+                    }
+                    (meter(power_share, power_level))
                     div class="sub" {
                         (level_note(power_level, "At limit"))
                         @if let Some(l) = r.power_limit_w { " Limit " (watts(l)) " W" }
@@ -277,16 +299,16 @@ fn figures(g: &GpuSample) -> Html {
                 }
                 div class="tile card" {
                     div class="label" { "Fan" }
-                    div class="value" { (num(r.fan_pct.map(f64::from), 0)) span class="unit" { " %" } }
-                    (meter(r.fan_pct.map(|f| f64::from(f) / 100.0), Level::Ok, "Fan speed"))
+                    div class="value" { (value(r.fan_pct.map(f64::from), 0, "%")) }
+                    (meter(r.fan_pct.map(|f| f64::from(f) / 100.0), Level::Ok))
                     div class="sub" { @if r.fan_pct == Some(0) { "Fans stopped (normal at low load)" } }
                 }
                 div class="tile card" {
                     div class="label" { "Graphics clock" }
-                    div class="value" { (num(r.clock_graphics_mhz.map(f64::from), 0)) span class="unit" { " MHz" } }
-                    (meter(r.clock_graphics_mhz.zip(info.clock_graphics_max_mhz).map(|(c, m)| f64::from(c) / f64::from(m)), Level::Ok, "Graphics clock against maximum"))
+                    div class="value" { (value(r.clock_graphics_mhz.map(f64::from), 0, " MHz")) }
+                    (meter(r.clock_graphics_mhz.zip(info.clock_graphics_max_mhz).map(|(c, m)| f64::from(c) / f64::from(m)), Level::Ok))
                     div class="sub" {
-                        "Memory " (num(r.clock_memory_mhz.map(f64::from), 0)) " MHz"
+                        "Memory " (value(r.clock_memory_mhz.map(f64::from), 0, " MHz"))
                     }
                 }
                 div class="tile card" {
@@ -296,16 +318,16 @@ fn figures(g: &GpuSample) -> Html {
                 div class="tile card" {
                     div class="label" { "Video engines" }
                     div class="value" {
-                        (num(r.encoder_pct.map(f64::from), 0)) span class="unit" { "% enc" } " "
-                        (num(r.decoder_pct.map(f64::from), 0)) span class="unit" { "% dec" }
+                        (value(r.encoder_pct.map(f64::from), 0, "%")) span class="unit" { " enc" } " "
+                        (value(r.decoder_pct.map(f64::from), 0, "%")) span class="unit" { " dec" }
                     }
                 }
                 div class="tile card" {
                     div class="label" { "PCIe traffic" }
                     div class="value" {
-                        (num(r.pcie_rx_kib_s.map(mb_s), 0)) span class="unit" { " MB/s in" }
+                        (value(r.pcie_rx_kb_s.map(mb_s), 0, " MB/s")) span class="unit" { " in" }
                     }
-                    div class="sub" { (num(r.pcie_tx_kib_s.map(mb_s), 0)) " MB/s out" }
+                    div class="sub" { (value(r.pcie_tx_kb_s.map(mb_s), 0, " MB/s")) " out" }
                 }
             }
         }
@@ -346,16 +368,32 @@ fn charts(view: View, health: &Health, samples: &[Arc<Sample>]) -> Vec<Chart> {
         .filter(|s| s.at_unix_ms >= t0)
         .map(AsRef::as_ref)
         .collect();
-    let times: Vec<u64> = in_window.iter().map(|s| s.at_unix_ms).collect();
+    // Group older samples so at most MAX_POINTS are drawn; the newest sample
+    // stays on its own, so the end of each line is the current reading.
+    let group = in_window.len().div_ceil(MAX_POINTS).max(1);
+    let (older, newest) = in_window.split_at(in_window.len().saturating_sub(1));
+    let groups: Vec<&[&Sample]> = older.chunks(group).chain([newest]).collect();
+    let times: Vec<u64> = groups
+        .iter()
+        .filter_map(|g| g.last().map(|s| s.at_unix_ms))
+        .collect();
     let pick = |f: &dyn Fn(&GpuSample) -> Option<f64>| -> Vec<Option<f64>> {
-        in_window
+        groups
             .iter()
-            .map(|s| s.gpus.get(view.gpu).and_then(f))
+            .filter(|g| !g.is_empty())
+            .map(|g| {
+                g.iter()
+                    .filter_map(|s| s.gpus.get(view.gpu).and_then(f))
+                    .filter(|v| v.is_finite())
+                    .reduce(f64::max)
+            })
             .collect()
     };
     let gpu = last.gpus.get(view.gpu);
     let info = gpu.map(|g| &g.info);
-    let gap_ms = (health.interval_ms * 3).max(3000);
+    let group_ms = health.interval_ms * group as u64;
+    let gap_ms = health.stale_after_ms + group_ms.saturating_sub(health.interval_ms);
+    let note = (group > 1).then(|| format!("· peak per {}", crate::format::span_label(group_ms)));
     let base = |id, title, unit, decimals, y_min_top, series, reference| Chart {
         id,
         title,
@@ -368,6 +406,7 @@ fn charts(view: View, health: &Health, samples: &[Arc<Sample>]) -> Vec<Chart> {
         series,
         reference,
         gap_ms,
+        note: note.clone(),
     };
     let s = |name, slot, values| Series { name, slot, values };
     vec![
@@ -461,12 +500,12 @@ fn charts(view: View, health: &Health, samples: &[Arc<Sample>]) -> Vec<Chart> {
                 s(
                     "In (to GPU)",
                     1,
-                    pick(&|g| g.reading.pcie_rx_kib_s.map(mb_s)),
+                    pick(&|g| g.reading.pcie_rx_kb_s.map(mb_s)),
                 ),
                 s(
                     "Out (from GPU)",
                     2,
-                    pick(&|g| g.reading.pcie_tx_kib_s.map(mb_s)),
+                    pick(&|g| g.reading.pcie_tx_kb_s.map(mb_s)),
                 ),
             ],
             None,
@@ -474,12 +513,15 @@ fn charts(view: View, health: &Health, samples: &[Arc<Sample>]) -> Vec<Chart> {
     ]
 }
 
-fn processes(g: &GpuSample) -> Html {
+fn processes(g: &GpuSample, per_app_error: Option<&str>) -> Html {
     html! {
         section class="procs card" aria-label="Apps using the GPU" {
             h3 { "Apps using the GPU" }
             @match &g.reading.processes {
-                None => p class="muted" { "Per-app data is not available right now." },
+                None => {
+                    p class="muted" { "Per-app data is not available right now." }
+                    @if let Some(e) = per_app_error { p class="muted" { (e) } }
+                },
                 Some(list) if list.is_empty() => p class="muted" { "No app is using the GPU." },
                 Some(list) => {
                     table {
@@ -510,7 +552,10 @@ fn processes(g: &GpuSample) -> Html {
 }
 
 fn process_row(p: &GpuProcess) -> Html {
-    let pct = |v: f64| num(Some(v), 1) + "%";
+    let pct = |v: Option<f64>| match v {
+        Some(_) => num(v, 1) + "%",
+        None => "n/a".to_owned(),
+    };
     html! {
         tr {
             td { (p.name) }
@@ -535,7 +580,7 @@ fn process_row(p: &GpuProcess) -> Html {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpu_mon_core::{GpuInfo, Hub, now_unix_ms};
+    use gpu_mon_core::{Collected, GpuInfo, Hub, now_unix_ms};
     use std::time::Duration;
 
     fn info() -> Arc<GpuInfo> {
@@ -544,6 +589,7 @@ mod tests {
             name: "Test <GPU>".into(),
             uuid: None,
             pci_bus_id: None,
+            pci_device_id: None,
             driver_version: Some("1.0".into()),
             memory_total_bytes: Some(24 << 30),
             temp_slowdown_c: Some(99),
@@ -554,7 +600,7 @@ mod tests {
     }
 
     fn hub_with(n: u64) -> Arc<Hub> {
-        let hub = Hub::new(Duration::from_secs(1), 100);
+        let hub = Hub::new(Duration::from_secs(1), 1000);
         let info = info();
         let now = now_unix_ms();
         for i in 0..n {
@@ -569,17 +615,20 @@ mod tests {
                 processes: Some(vec![GpuProcess {
                     pid: 7,
                     name: "<evil>.exe".into(),
-                    util_pct: 12.0,
+                    util_pct: Some(12.0),
                     dedicated_bytes: None,
                     ..GpuProcess::default()
                 }]),
                 ..GpuReading::default()
             };
             hub.publish(
-                vec![GpuSample {
-                    info: Arc::clone(&info),
-                    reading,
-                }],
+                Collected {
+                    gpus: vec![GpuSample {
+                        info: Arc::clone(&info),
+                        reading,
+                    }],
+                    per_app_error: None,
+                },
                 now - (n - i) * 1000,
                 Duration::from_millis(3),
             );
@@ -587,53 +636,81 @@ mod tests {
         hub
     }
 
+    fn view(window_s: u64, gpu: usize) -> View {
+        View { window_s, gpu }
+    }
+
     #[test]
     fn page_renders_and_escapes_untrusted_names() {
         let hub = hub_with(20);
-        let html = page(
-            View {
-                window_s: 60,
-                gpu: 0,
-            },
-            &hub.health(now_unix_ms()),
-            &hub.since(0),
-        )
-        .into_string();
+        let html = page(view(60, 0), &hub.health(), &hub.since(0)).into_string();
         assert!(html.contains("Test &lt;GPU&gt;"));
         assert!(html.contains("&lt;evil&gt;.exe"));
         assert!(!html.contains("<evil>"));
         // Severe temperature is flagged with a word, not colour alone.
         assert!(html.contains("Hot"));
         assert!(html.contains("Thermal"));
+        // Unknown per-engine figures read "n/a", never 0.
+        assert!(html.contains(">n/a<"));
     }
 
     #[test]
     fn live_without_samples_says_waiting() {
         let hub = Hub::new(Duration::from_secs(1), 10);
-        let html = live(
-            View {
-                window_s: 60,
-                gpu: 0,
-            },
-            &hub.health(0),
-            &[],
-        )
-        .into_string();
+        let html = live(view(60, 0), &hub.health(), &[]).into_string();
         assert!(html.contains("Waiting for the first reading"));
     }
 
     #[test]
-    fn missing_gpu_index_is_handled() {
+    fn missing_gpu_index_is_named() {
         let hub = hub_with(3);
-        let html = live(
-            View {
-                window_s: 60,
-                gpu: 5,
-            },
-            &hub.health(now_unix_ms()),
-            &hub.since(0),
-        )
-        .into_string();
-        assert!(html.contains("No GPU reading"));
+        let html = live(view(60, 5), &hub.health(), &hub.since(0)).into_string();
+        assert!(html.contains("There is no GPU 5"));
+    }
+
+    #[test]
+    fn missing_values_have_no_units() {
+        let g = GpuSample {
+            info: info(),
+            reading: GpuReading::default(),
+        };
+        let html = figures(&g).into_string();
+        assert!(!html.contains("n/a<span class=\"unit\"> °C"));
+        assert!(!html.contains("n/a<span class=\"unit\"> W"));
+    }
+
+    #[test]
+    fn long_windows_are_thinned_to_peaks() {
+        let hub = hub_with(900);
+        let samples = hub.since(0);
+        let charts = charts(view(900, 0), &hub.health(), &samples);
+        let util = &charts[0];
+        assert!(util.times.len() <= MAX_POINTS + 1, "{}", util.times.len());
+        assert!(util.note.is_some());
+        // Values cycle 0..90 every ten samples; grouping keeps the peaks.
+        let peak = util.series[0]
+            .values
+            .iter()
+            .flatten()
+            .fold(0.0, |a: f64, b| a.max(*b));
+        assert!((peak - 90.0).abs() < f64::EPSILON);
+        // The newest point is the newest sample, not a group.
+        assert_eq!(
+            *util.times.last().unwrap(),
+            samples.last().unwrap().at_unix_ms
+        );
+        // Short windows are drawn in full.
+        let charts = super::charts(view(60, 0), &hub.health(), &samples);
+        assert!(charts[0].note.is_none());
+    }
+
+    #[test]
+    fn non_live_states_show_icon_word_and_error() {
+        let hub = hub_with(3);
+        hub.record_error(State::Degraded, "driver said no".into());
+        let html = live(view(60, 0), &hub.health(), &hub.since(0)).into_string();
+        assert!(html.contains("Degraded"));
+        assert!(html.contains("driver said no"));
+        assert!(html.contains("class=\"icon\""));
     }
 }

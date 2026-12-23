@@ -16,7 +16,7 @@ use desktop::{Running, UserEvent, os};
 
 /// Live GPU monitor: tray icon plus a dashboard window.
 #[derive(Debug, Parser)]
-#[command(version, about)]
+#[command(version)]
 struct Cli {
     #[command(flatten)]
     settings: Settings,
@@ -39,7 +39,10 @@ fn main() -> ExitCode {
             };
         }
     };
-    let _log_guard = gpu_mon::init_file_logging();
+    // Kept in `Running` and dropped last: the event loop ends the process with
+    // `exit`, so a guard left here would never flush the final log lines.
+    let log_guard = gpu_mon::init_file_logging();
+    os::show_panics();
     let s = cli.settings;
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
@@ -64,6 +67,9 @@ fn main() -> ExitCode {
     let listener = match runtime.block_on(gpu_mon_web::claim(s.port)) {
         Ok(l) => l,
         Err(ClaimError::GpuMon) => {
+            // Let the running copy take the foreground; Windows otherwise
+            // refuses focus to a process the user did not just click.
+            os::allow_foreground();
             if !runtime.block_on(gpu_mon_web::request_show(s.port)) {
                 // A headless gpu-mon-server holds the port: show it in the browser.
                 os::open_in_browser(&s.url());
@@ -95,13 +101,16 @@ fn main() -> ExitCode {
     let on_show: gpu_mon_web::ShowHook = std::sync::Arc::new(move || {
         let _ = show_proxy.send_event(UserEvent::Show);
     });
-    let router = gpu_mon_web::router(std::sync::Arc::clone(&hub), s.port, Some(on_show));
-    let (server_stop, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let shutdown = gpu_mon_web::Shutdown::new();
+    let router = gpu_mon_web::router(
+        std::sync::Arc::clone(&hub),
+        s.port,
+        Some(on_show),
+        shutdown.signal(),
+    );
+    let signal = shutdown.signal();
     runtime.spawn(async move {
-        let shutdown = async {
-            let _ = stop_rx.await;
-        };
-        if let Err(e) = gpu_mon_web::serve(listener, router, shutdown).await {
+        if let Err(e) = gpu_mon_web::serve(listener, router, signal).await {
             tracing::error!(error = %e, "server stopped with an error");
         }
     });
@@ -113,9 +122,11 @@ fn main() -> ExitCode {
             runtime,
             hub,
             sampler,
-            server_stop,
+            shutdown,
             url: s.url(),
             start_hidden: cli.minimized,
+            logs_to_file: log_guard.is_some(),
+            log_guard,
         },
     )
 }

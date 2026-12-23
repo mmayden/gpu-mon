@@ -1,7 +1,10 @@
 //! Shared start-up for the two gpu-mon programs: settings, logging and the
 //! sampler. `gpu-mon` adds a tray icon and a window; `gpu-mon-server` runs
-//! headless in a terminal or as a service.
+//! headless, in a terminal or under a process supervisor.
 
+pub mod art;
+
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,7 +18,8 @@ use tracing_subscriber::EnvFilter;
 #[derive(Debug, Clone, Args)]
 pub struct Settings {
     /// Port to serve the dashboard on (loopback only).
-    #[arg(long, default_value_t = gpu_mon_web::DEFAULT_PORT, env = "GPU_MON_PORT")]
+    #[arg(long, default_value_t = gpu_mon_web::DEFAULT_PORT, env = "GPU_MON_PORT",
+        value_parser = clap::value_parser!(u16).range(1..))]
     pub port: u16,
 
     /// Milliseconds between samples.
@@ -58,18 +62,21 @@ fn filter() -> EnvFilter {
     EnvFilter::try_from_env("GPU_MON_LOG").unwrap_or_else(|_| EnvFilter::new("info"))
 }
 
-/// Logs to standard error (the headless server).
+/// Logs to standard error (the headless server). Colour only on a terminal,
+/// so a supervisor's log file gets plain text.
 pub fn init_stderr_logging() {
     tracing_subscriber::fmt()
         .with_env_filter(filter())
+        .with_ansi(std::io::stderr().is_terminal())
         .with_writer(std::io::stderr)
         .init();
     log_panics();
 }
 
 /// Logs to daily files, keeping a week (the desktop app has no console).
-/// Falls back to standard error if the folder cannot be created. Keep the
-/// returned guard alive: dropping it flushes and stops the log writer.
+/// Falls back to standard error if the folder cannot be created, and then
+/// returns `None`. Keep the guard alive until exit and drop it last: dropping
+/// it flushes the log writer.
 pub fn init_file_logging() -> Option<WorkerGuard> {
     let appender = log_dir().and_then(|dir| {
         tracing_appender::rolling::Builder::new()
@@ -91,6 +98,7 @@ pub fn init_file_logging() -> Option<WorkerGuard> {
     } else {
         tracing_subscriber::fmt()
             .with_env_filter(filter())
+            .with_ansi(false)
             .with_writer(std::io::stderr)
             .init();
         tracing::warn!("could not open the log folder; logging to standard error");
@@ -101,10 +109,14 @@ pub fn init_file_logging() -> Option<WorkerGuard> {
 }
 
 /// Sends panic messages to the log as well, so a crash in a program with no
-/// console leaves a trace.
+/// console leaves a trace. Panics on the sampler thread are left to the hub,
+/// which records them and logs each new one once.
 fn log_panics() {
     let default = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        if std::thread::current().name() == Some(gpu_mon_core::SAMPLER_THREAD_NAME) {
+            return;
+        }
         tracing::error!(%info, "panic");
         default(info);
     }));
@@ -132,6 +144,7 @@ mod tests {
     #[test]
     fn rejects_out_of_range_interval() {
         assert!(Cli::try_parse_from(["x", "--interval-ms", "10"]).is_err());
+        assert!(Cli::try_parse_from(["x", "--port", "0"]).is_err());
         assert!(Cli::try_parse_from(["x", "--history-minutes", "0"]).is_err());
         let cli = Cli::parse_from(["x", "--interval-ms", "500", "--history-minutes", "5"]);
         assert_eq!(cli.settings.history_len(), 600);

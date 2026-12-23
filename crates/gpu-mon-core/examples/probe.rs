@@ -9,10 +9,15 @@ fn main() {
     let _ = src.sample();
     std::thread::sleep(std::time::Duration::from_secs(1));
     match src.sample() {
-        Ok(gpus) => println!(
-            "{}",
-            serde_json::to_string_pretty(&gpus).expect("serialisable")
-        ),
+        Ok(c) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&c.gpus).expect("serialisable")
+            );
+            if let Some(e) = c.per_app_error {
+                eprintln!("per-app data: {e}");
+            }
+        }
         Err(e) => eprintln!("error: {e}"),
     }
 }

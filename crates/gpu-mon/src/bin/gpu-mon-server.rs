@@ -1,5 +1,7 @@
 //! Headless gpu-mon: samples the GPU and serves the dashboard, metrics and
-//! health check on loopback until Ctrl+C. Logs go to standard error.
+//! health check on loopback until Ctrl+C. Logs go to standard error. To run it
+//! in the background, use a process supervisor or Task Scheduler; it is not a
+//! Windows service by itself.
 
 use std::process::ExitCode;
 
@@ -9,7 +11,7 @@ use gpu_mon_web::ClaimError;
 
 /// Live GPU monitor, headless. Open the printed address in a browser.
 #[derive(Debug, Parser)]
-#[command(version, about)]
+#[command(version)]
 struct Cli {
     #[command(flatten)]
     settings: Settings,
@@ -47,12 +49,16 @@ async fn main() -> ExitCode {
         }
     };
     tracing::info!(url = %s.url(), interval_ms = s.interval_ms, "gpu-mon serving");
-    let router = gpu_mon_web::router(hub, s.port, None);
-    let shutdown = async {
-        let _ = tokio::signal::ctrl_c().await;
-        tracing::info!("shutting down");
-    };
-    let result = gpu_mon_web::serve(listener, router, shutdown).await;
+    let shutdown = gpu_mon_web::Shutdown::new();
+    let router = gpu_mon_web::router(hub, s.port, None, shutdown.signal());
+    let server = tokio::spawn(gpu_mon_web::serve(listener, router, shutdown.signal()));
+    let _ = tokio::signal::ctrl_c().await;
+    tracing::info!("shutting down");
+    // Open dashboard tabs end with the signal, so this returns promptly.
+    shutdown.trigger();
+    let result = server
+        .await
+        .unwrap_or_else(|e| Err(std::io::Error::other(e)));
     drop(sampler);
     match result {
         Ok(()) => ExitCode::SUCCESS,

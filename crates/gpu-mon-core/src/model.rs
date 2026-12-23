@@ -16,6 +16,9 @@ pub struct GpuInfo {
     pub name: String,
     pub uuid: Option<String>,
     pub pci_bus_id: Option<String>,
+    /// PCI vendor ID in the low 16 bits, device ID in the high 16 bits, as
+    /// NVML reports it. Used to find this GPU among the Windows adapters.
+    pub pci_device_id: Option<u32>,
     pub driver_version: Option<String>,
     pub memory_total_bytes: Option<u64>,
     /// Temperature at which the GPU starts slowing itself down.
@@ -95,13 +98,16 @@ impl EngineKind {
 pub struct GpuProcess {
     pub pid: u32,
     pub name: String,
-    /// Busiest engine family, in percent: the figure Task Manager shows.
-    pub util_pct: f64,
-    pub three_d_pct: f64,
-    pub compute_pct: f64,
-    pub copy_pct: f64,
-    pub video_encode_pct: f64,
-    pub video_decode_pct: f64,
+    /// Busiest engine, in percent: the figure Task Manager shows. `None` when
+    /// Windows reported no engine for this process (memory only).
+    pub util_pct: Option<f64>,
+    /// Per engine family. `None` when this GPU has no such engine in the
+    /// counters (many drivers report CUDA work under 3D, with no Compute engine).
+    pub three_d_pct: Option<f64>,
+    pub compute_pct: Option<f64>,
+    pub copy_pct: Option<f64>,
+    pub video_encode_pct: Option<f64>,
+    pub video_decode_pct: Option<f64>,
     /// Dedicated VRAM in use. `None` when Windows reported an impossible value.
     pub dedicated_bytes: Option<u64>,
 }
@@ -127,8 +133,9 @@ pub struct GpuReading {
     pub pstate: Option<u8>,
     /// `None` when the query failed; empty when nothing limits the clocks.
     pub clock_limits: Option<Vec<ClockLimit>>,
-    pub pcie_tx_kib_s: Option<u32>,
-    pub pcie_rx_kib_s: Option<u32>,
+    /// PCI Express traffic in kilobytes (1000 bytes) per second, as NVML documents it.
+    pub pcie_tx_kb_s: Option<u32>,
+    pub pcie_rx_kb_s: Option<u32>,
     /// Current link generation and width: the GPU lowers them when idle to save power.
     pub pcie_link_gen: Option<u32>,
     pub pcie_link_width: Option<u32>,
@@ -154,4 +161,7 @@ pub struct Sample {
     /// How long the collection took, in milliseconds.
     pub took_ms: u32,
     pub gpus: Vec<GpuSample>,
+    /// Why per-app data is missing this tick, when it is: shown on the page,
+    /// in `/healthz` and in `/metrics`.
+    pub per_app_error: Option<String>,
 }

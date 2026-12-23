@@ -4,6 +4,8 @@ description = "Live GPU monitor: tray app with a dashboard window, and a headles
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
 publish.workspace = true
 
 [lib]
@@ -33,9 +35,14 @@ wry.workspace = true
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [
   "Win32_Foundation",
+  "Win32_System_Com",
+  "Win32_UI_HiDpi",
   "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",
 ] }
+
+[build-dependencies]
+winresource.workspace = true
 
 [lints]
 workspace = true

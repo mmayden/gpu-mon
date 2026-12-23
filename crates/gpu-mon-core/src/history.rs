@@ -51,7 +51,8 @@ impl History {
 
     /// Samples taken at or after `since_unix_ms`, oldest first.
     pub fn since(&self, since_unix_ms: u64) -> Vec<Arc<Sample>> {
-        // Samples are pushed in time order, so find the first one in range.
+        // The hub keeps samples in time order (it clamps clock steps), so
+        // the first one in range can be found by bisection.
         let start = self
             .samples
             .partition_point(|s| s.at_unix_ms < since_unix_ms);
@@ -69,6 +70,7 @@ mod tests {
             at_unix_ms: at,
             took_ms: 0,
             gpus: Vec::new(),
+            per_app_error: None,
         })
     }
 

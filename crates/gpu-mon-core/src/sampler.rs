@@ -5,16 +5,21 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread::JoinHandle;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::hub::{Hub, State};
 use crate::source::{Source, SourceError};
 
-/// Running sampler. Dropping it stops the thread and waits for it.
+/// Running sampler. Dropping it stops the thread and waits a bounded time for
+/// it: a driver call that never returns must not keep the program from exiting.
 #[derive(Debug)]
 pub struct Sampler {
     stop: Option<mpsc::Sender<()>>,
+    /// Disconnects when the thread ends.
+    done: mpsc::Receiver<()>,
     thread: Option<JoinHandle<()>>,
+    /// How long `drop` waits for the thread.
+    grace: Duration,
 }
 
 impl Sampler {
@@ -22,10 +27,12 @@ impl Sampler {
     /// Windows counters are blocking calls, so they stay off the async runtime.
     pub fn spawn(hub: Arc<Hub>, mut source: Box<dyn Source>) -> std::io::Result<Self> {
         let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let interval = hub.interval();
         let thread = std::thread::Builder::new()
-            .name("gpu-sampler".into())
+            .name(THREAD_NAME.into())
             .spawn(move || {
-                let interval = hub.interval();
+                let _done = done_tx;
                 let mut next = Instant::now();
                 loop {
                     tick(&hub, source.as_mut());
@@ -45,16 +52,32 @@ impl Sampler {
             })?;
         Ok(Self {
             stop: Some(stop_tx),
+            done: done_rx,
             thread: Some(thread),
+            grace: interval + Duration::from_secs(2),
         })
     }
 }
 
+/// The sampler thread's name, so a panic hook can tell its panics apart: the
+/// hub already records those, once per change.
+pub const THREAD_NAME: &str = "gpu-sampler";
+
 impl Drop for Sampler {
     fn drop(&mut self) {
         drop(self.stop.take());
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
+        let Some(thread) = self.thread.take() else {
+            return;
+        };
+        match self.done.recv_timeout(self.grace) {
+            Err(RecvTimeoutError::Disconnected) => {
+                let _ = thread.join();
+            }
+            Ok(()) | Err(RecvTimeoutError::Timeout) => {
+                // Stuck in a driver call. Leave the thread behind; the process
+                // exit that follows ends it.
+                tracing::warn!(grace = ?self.grace, "sampler did not stop in time; leaving it");
+            }
         }
     }
 }
@@ -65,7 +88,7 @@ fn tick(hub: &Hub, source: &mut dyn Source) {
     // A panic in a driver binding must not end sampling for good: record it
     // and try again next tick.
     match catch_unwind(AssertUnwindSafe(|| source.sample())) {
-        Ok(Ok(gpus)) => hub.publish(gpus, at, started.elapsed()),
+        Ok(Ok(collected)) => hub.publish(collected, at, started.elapsed()),
         Ok(Err(SourceError::Unavailable(m))) => hub.record_error(State::Unavailable, m),
         Ok(Err(e @ SourceError::Failed(_))) => hub.record_error(State::Degraded, e.to_string()),
         Err(panic) => {
@@ -89,13 +112,12 @@ pub fn now_unix_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::GpuSample;
-    use std::time::Duration;
+    use crate::source::Collected;
 
-    struct Scripted(Vec<Result<Vec<GpuSample>, SourceError>>);
+    struct Scripted(Vec<Result<Collected, SourceError>>);
 
     impl Source for Scripted {
-        fn sample(&mut self) -> Result<Vec<GpuSample>, SourceError> {
+        fn sample(&mut self) -> Result<Collected, SourceError> {
             match self.0.pop() {
                 Some(r) => r,
                 None => panic!("script exhausted"),
@@ -106,36 +128,68 @@ mod tests {
     #[test]
     fn records_success_failure_and_panic() {
         let hub = Hub::new(Duration::from_millis(10), 10);
-        let mut src = Scripted(vec![Err(SourceError::Failed("bad".into())), Ok(Vec::new())]);
+        let mut src = Scripted(vec![
+            Err(SourceError::Failed("bad".into())),
+            Ok(Collected::default()),
+        ]);
         tick(&hub, &mut src);
-        assert_eq!(hub.health(now_unix_ms()).state, State::Live);
+        assert_eq!(hub.health().state, State::Live);
         tick(&hub, &mut src);
-        assert_eq!(hub.health(now_unix_ms()).state, State::Degraded);
+        assert_eq!(hub.health().state, State::Degraded);
         tick(&hub, &mut src); // panics inside the source
-        let h = hub.health(now_unix_ms());
+        let h = hub.health();
         assert_eq!(h.errors_total, 2);
         assert!(h.last_error.unwrap().contains("panicked"));
+    }
+
+    /// Waits up to two seconds for `cond`, so the test does not depend on
+    /// timer resolution or machine load.
+    fn eventually(cond: impl Fn() -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if cond() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        cond()
     }
 
     #[test]
     fn thread_samples_and_stops_on_drop() {
         struct Empty;
         impl Source for Empty {
-            fn sample(&mut self) -> Result<Vec<GpuSample>, SourceError> {
-                Ok(Vec::new())
+            fn sample(&mut self) -> Result<Collected, SourceError> {
+                Ok(Collected::default())
             }
         }
-        let hub = Hub::new(Duration::from_millis(5), 100);
+        let hub = Hub::new(Duration::from_millis(10), 100);
         let sampler = Sampler::spawn(Arc::clone(&hub), Box::new(Empty)).unwrap();
-        std::thread::sleep(Duration::from_millis(60));
+        assert!(eventually(|| hub.health().samples_total >= 3));
         drop(sampler);
-        let n = hub.health(now_unix_ms()).samples_total;
-        assert!(n >= 3, "only {n} samples");
-        std::thread::sleep(Duration::from_millis(30));
-        assert_eq!(
-            hub.health(now_unix_ms()).samples_total,
-            n,
-            "kept sampling after drop"
-        );
+        let n = hub.health().samples_total;
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(hub.health().samples_total, n, "kept sampling after drop");
+    }
+
+    #[test]
+    fn drop_does_not_wait_forever_for_a_stuck_source() {
+        struct Stuck(Arc<std::sync::Barrier>);
+        impl Source for Stuck {
+            fn sample(&mut self) -> Result<Collected, SourceError> {
+                self.0.wait();
+                std::thread::sleep(Duration::from_secs(30));
+                Ok(Collected::default())
+            }
+        }
+        let hub = Hub::new(Duration::from_millis(10), 10);
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let mut sampler =
+            Sampler::spawn(Arc::clone(&hub), Box::new(Stuck(Arc::clone(&entered)))).unwrap();
+        sampler.grace = Duration::from_millis(100);
+        entered.wait();
+        let started = Instant::now();
+        drop(sampler);
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 }

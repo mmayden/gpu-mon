@@ -4,24 +4,22 @@
 //! Closing the window keeps gpu-mon running in the tray and frees the web view;
 //! the tray menu's Quit ends it.
 
-mod art;
 pub mod os;
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpu_mon_core::{Hub, Sampler, State, now_unix_ms};
+use gpu_mon::art::{self, Tone};
+use gpu_mon_core::{Hub, Sampler, State};
 use tao::dpi::LogicalSize;
 use tao::event::{Event, StartCause, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget};
 use tao::window::{Window, WindowBuilder};
 use tokio::runtime::Runtime;
-use tokio::sync::oneshot;
+use tracing_appender::non_blocking::WorkerGuard;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use wry::{NewWindowResponse, WebContext, WebView, WebViewBuilder};
-
-use self::art::Tone;
 
 /// What the tray shows, computed off the UI thread.
 #[derive(Debug, Clone)]
@@ -39,14 +37,18 @@ pub enum UserEvent {
     Status(TrayStatus),
 }
 
-/// Everything the running app owns. Fields are dropped in order on quit.
+/// Everything the running app owns. `quit` takes it apart in a set order.
 pub struct Running {
     pub runtime: Runtime,
     pub hub: Arc<Hub>,
     pub sampler: Sampler,
-    pub server_stop: oneshot::Sender<()>,
+    pub shutdown: gpu_mon_web::Shutdown,
     pub url: String,
     pub start_hidden: bool,
+    /// False when logging fell back to standard error, which this windowed
+    /// program does not have: the tray says so.
+    pub logs_to_file: bool,
+    pub log_guard: Option<WorkerGuard>,
 }
 
 /// The window and its web view. The web view must drop before the window.
@@ -144,14 +146,18 @@ pub fn run(event_loop: tao::event_loop::EventLoop<UserEvent>, running: Running) 
     })
 }
 
+/// Stops everything, each step bounded in time, so a hung driver call cannot
+/// leave an invisible process behind. The log is flushed last.
 fn quit(ui: &mut Ui, running: &mut Option<Running>) {
     ui.shown = None;
     ui.tray = None;
     if let Some(r) = running.take() {
         tracing::info!("quitting");
-        let _ = r.server_stop.send(());
-        drop(r.sampler);
+        r.shutdown.trigger();
         r.runtime.shutdown_timeout(Duration::from_secs(2));
+        drop(r.sampler);
+        tracing::info!("stopped");
+        drop(r.log_guard);
     }
 }
 
@@ -171,6 +177,7 @@ fn forward_tray_events(proxy: &EventLoopProxy<UserEvent>) {
 /// so a stalled sampler still turns the icon red.
 fn spawn_status_feed(running: &Running, proxy: EventLoopProxy<UserEvent>) {
     let hub = Arc::clone(&running.hub);
+    let logs_to_file = running.logs_to_file;
     running.runtime.spawn(async move {
         let mut rx = hub.subscribe();
         let mut tick = tokio::time::interval(Duration::from_secs(2));
@@ -179,15 +186,18 @@ fn spawn_status_feed(running: &Running, proxy: EventLoopProxy<UserEvent>) {
                 changed = rx.changed() => if changed.is_err() { break },
                 _ = tick.tick() => {}
             }
-            if proxy.send_event(UserEvent::Status(status(&hub))).is_err() {
+            if proxy
+                .send_event(UserEvent::Status(status(&hub, logs_to_file)))
+                .is_err()
+            {
                 break;
             }
         }
     });
 }
 
-fn status(hub: &Hub) -> TrayStatus {
-    let health = hub.health(now_unix_ms());
+fn status(hub: &Hub, logs_to_file: bool) -> TrayStatus {
+    let health = hub.health();
     let latest = hub.latest();
     let gpu = latest.as_ref().and_then(|s| s.gpus.first());
     let tone = match health.state {
@@ -225,6 +235,11 @@ fn status(hub: &Hub) -> TrayStatus {
         }
         (state, _) => format!("gpu-mon: {}", state.label()),
     };
+    let tooltip = if logs_to_file {
+        tooltip
+    } else {
+        format!("{tooltip} · log file unavailable")
+    };
     TrayStatus {
         load: gpu.and_then(|g| g.reading.util_gpu_pct),
         tone,
@@ -239,7 +254,8 @@ fn build_tray(ui: &Ui) -> Option<TrayIcon> {
         tracing::error!(error = %e, "tray menu");
         return None;
     }
-    let icon = tray_icon::Icon::from_rgba(art::gauge(32, 0, Tone::Degraded), 32, 32).ok()?;
+    let size = os::tray_icon_size();
+    let icon = tray_icon::Icon::from_rgba(art::gauge(size, 0, Tone::Degraded), size, size).ok()?;
     TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         .with_menu_on_left_click(false)
@@ -258,9 +274,12 @@ impl Ui {
         let key = (s.tone, s.load.map(|l| l / 5));
         if self.last_tone != Some(key) {
             self.last_tone = Some(key);
-            if let Ok(icon) =
-                tray_icon::Icon::from_rgba(art::gauge(32, s.load.unwrap_or(0), s.tone), 32, 32)
-            {
+            let size = os::tray_icon_size();
+            if let Ok(icon) = tray_icon::Icon::from_rgba(
+                art::gauge(size, s.load.unwrap_or(0), s.tone),
+                size,
+                size,
+            ) {
                 let _ = tray.set_icon(Some(icon));
             }
         }
@@ -296,6 +315,9 @@ impl Ui {
             .with_inner_size(LogicalSize::new(1280.0, 900.0))
             .with_min_inner_size(LogicalSize::new(420.0, 320.0))
             .with_window_icon(icon)
+            // Shown once the web view exists, so there is no blank flash, and
+            // no window at all if the web view cannot start.
+            .with_visible(false)
             .build(target)
             .map_err(|e| e.to_string())?;
         let nav_origin = self.url.trim_end_matches('/').to_owned();
@@ -316,6 +338,7 @@ impl Ui {
             })
             .build(&window)
             .map_err(|e| e.to_string())?;
+        window.set_visible(true);
         window.set_focus();
         Ok(Shown { webview, window })
     }

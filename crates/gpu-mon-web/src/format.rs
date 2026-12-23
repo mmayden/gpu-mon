@@ -7,10 +7,30 @@ pub fn gib(bytes: u64) -> f64 {
     bytes as f64 / GIB
 }
 
-/// Formats with `decimals` places, or "n/a" for `None`.
+/// Formats with `decimals` places and a thousands separator, or "n/a" for
+/// `None`. Matches the axis labels, so "3,000" reads the same everywhere.
 pub fn num(v: Option<f64>, decimals: usize) -> String {
-    v.filter(|v| v.is_finite())
-        .map_or_else(|| "n/a".to_owned(), |v| format!("{v:.decimals$}"))
+    let Some(v) = v.filter(|v| v.is_finite()) else {
+        return "n/a".to_owned();
+    };
+    let digits = format!("{:.decimals$}", v.abs());
+    let (int, frac) = digits.split_once('.').unwrap_or((&digits, ""));
+    let mut out = String::new();
+    // Rounds to zero: no minus sign.
+    if v < 0.0 && digits.bytes().any(|b| (b'1'..=b'9').contains(&b)) {
+        out.push('-');
+    }
+    for (i, c) in int.chars().enumerate() {
+        if i > 0 && (int.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    if !frac.is_empty() {
+        out.push('.');
+        out.push_str(frac);
+    }
+    out
 }
 
 /// Watts: one decimal below 100 W, none above.
@@ -36,6 +56,17 @@ pub fn ago(ms: u64) -> String {
         format!("-{} min", s / 60)
     } else {
         format!("-{s} s")
+    }
+}
+
+/// A duration label for notes, e.g. "2 s", "1.5 s", "2 min".
+pub fn span_label(ms: u64) -> String {
+    if ms >= 60_000 && ms.is_multiple_of(60_000) {
+        format!("{} min", ms / 60_000)
+    } else if ms.is_multiple_of(1000) {
+        format!("{} s", ms / 1000)
+    } else {
+        format!("{:.1} s", ms as f64 / 1000.0)
     }
 }
 
@@ -111,8 +142,17 @@ mod tests {
         assert_eq!(watts(41.51), "41.5");
         assert_eq!(watts(312.4), "312");
         assert_eq!(num(None, 1), "n/a");
+        assert_eq!(num(Some(f64::NAN), 1), "n/a");
+        assert_eq!(num(Some(3000.0), 0), "3,000");
+        assert_eq!(num(Some(1234.56), 1), "1,234.6");
+        assert_eq!(num(Some(-0.04), 1), "0.0");
+        assert_eq!(num(Some(-1500.0), 0), "-1,500");
+        assert_eq!(num(Some(999.96), 1), "1,000.0");
         assert_eq!(ago(300_000), "-5 min");
         assert_eq!(ago(45_000), "-45 s");
         assert_eq!(ago(10), "now");
+        assert_eq!(span_label(2000), "2 s");
+        assert_eq!(span_label(1500), "1.5 s");
+        assert_eq!(span_label(120_000), "2 min");
     }
 }
